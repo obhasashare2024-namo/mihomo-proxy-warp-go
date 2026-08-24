@@ -53,12 +53,15 @@ type MihomoConfigItem struct {
 }
 
 type MihomoSyncResult struct {
-	Path          string     `json:"path"`
-	ProxyCount    int        `json:"proxyCount"`
-	ListenerCount int        `json:"listenerCount"`
-	Reloaded      bool       `json:"reloaded"`
-	Warning       string     `json:"warning,omitempty"`
-	UpdatedAt     *time.Time `json:"updatedAt,omitempty"`
+	Path             string     `json:"path"`
+	ProxyCount       int        `json:"proxyCount"`
+	ListenerCount    int        `json:"listenerCount"`
+	WarpTotal        int        `json:"warpTotal"`
+	WarpDifferented  int        `json:"warpDifferented"`
+	WarpMissing      int        `json:"warpMissing"`
+	Reloaded         bool       `json:"reloaded"`
+	Warning          string     `json:"warning,omitempty"`
+	UpdatedAt        *time.Time `json:"updatedAt,omitempty"`
 }
 
 type MihomoConfigService struct {
@@ -66,6 +69,7 @@ type MihomoConfigService struct {
 	configPath        string
 	controllerURL     string
 	runtimeConfigPath string
+	warp              *WarpService
 }
 
 type mihomoSyncEntry struct {
@@ -80,6 +84,77 @@ func NewMihomoConfigService(store NodeStore, configPath, controllerURL, runtimeC
 		controllerURL:     strings.TrimRight(strings.TrimSpace(controllerURL), "/"),
 		runtimeConfigPath: strings.TrimSpace(runtimeConfigPath),
 	}
+}
+
+// WithWarp 注入 ocpx2xx 差异化 WARP 身份服务。
+func (s *MihomoConfigService) WithWarp(warp *WarpService) *MihomoConfigService {
+	s.warp = warp
+	return s
+}
+
+// applyWarpDifferentiation 将每个 wireguard 节点(ocpx2xx, 41000+)的专属 WARP 身份
+// (独立密钥/IPv6/DeviceID)叠加到生成的 proxy 配置上，并回写 DB 使 Web 面板可见。
+// 返回值：wireguard 总数、已差异数、缺失身份数。
+func (s *MihomoConfigService) applyWarpDifferentiation(ctx context.Context, proxies []map[string]any, nodes []domain.Node) (int, int, int, error) {
+	if s == nil || s.warp == nil {
+		return 0, 0, 0, nil
+	}
+	identities, err := s.warp.IdentityByPort(ctx)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("load warp identities failed: %w", err)
+	}
+	nodeNameByPort := make(map[int]string, len(nodes))
+	for _, node := range nodes {
+		nodeNameByPort[node.Port] = strings.TrimSpace(node.Name)
+	}
+	total := 0
+	differented := 0
+	missing := 0
+	persist := make([]StoredNodeProxyConfig, 0)
+	for idx, proxy := range proxies {
+		if !strings.EqualFold(strings.TrimSpace(stringValue(proxy["type"])), "wireguard") {
+			continue
+		}
+		total++
+		port := nodes[idx].Port
+		ident, ok := identities[port]
+		if !ok {
+			missing++
+			continue
+		}
+		proxy["private-key"] = ident.PrivateKey
+		if strings.TrimSpace(ident.PeerPublicKey) != "" {
+			proxy["public-key"] = ident.PeerPublicKey
+		}
+		if strings.TrimSpace(ident.AddressV4) != "" {
+			proxy["ip"] = ident.AddressV4
+		}
+		if strings.TrimSpace(ident.AddressV6) != "" {
+			proxy["ipv6"] = ident.AddressV6
+		}
+		proxy["udp"] = true
+		proxy["remote-dns-resolve"] = true
+		// dialer-proxy 必须链到前置直连节点；若存储配置缺失或指向自身则按端口修复
+		dialer := strings.TrimSpace(stringValue(proxy["dialer-proxy"]))
+		parentName := nodeNameByPort[ident.NodePort]
+		if parentName != "" && (dialer == "" || dialer == stringValue(proxy["name"])) {
+			proxy["dialer-proxy"] = parentName
+		}
+		differented++
+		if proxyJSON, err := marshalProxyConfigJSON(proxy); err == nil {
+			persist = append(persist, StoredNodeProxyConfig{
+				Port:      port,
+				NodeID:    nodes[idx].ID,
+				ProxyJSON: proxyJSON,
+			})
+		}
+	}
+	if len(persist) > 0 {
+		if err := s.store.UpsertNodeProxyConfigs(ctx, persist); err != nil {
+			return total, differented, missing, fmt.Errorf("persist warp-differented configs failed: %w", err)
+		}
+	}
+	return total, differented, missing, nil
 }
 
 func (s *MihomoConfigService) List(_ context.Context, query MihomoConfigQuery) (*MihomoConfigPage, error) {
@@ -235,6 +310,7 @@ func (s *MihomoConfigService) Sync(ctx context.Context) (*MihomoSyncResult, erro
 	}
 
 	proxies, proxyNames := ensureUniqueSyncProxyNames(entries)
+	warpTotal, warpDifferented, warpMissing, warpErr := s.applyWarpDifferentiation(ctx, proxies, effectiveNodes)
 	doc := buildSyncedMihomoConfig(currentDoc, proxies, effectiveNodes, proxyNames)
 	if err := os.MkdirAll(filepath.Dir(s.configPath), 0o755); err != nil {
 		return nil, fmt.Errorf("create config dir failed: %w", err)
@@ -251,13 +327,23 @@ func (s *MihomoConfigService) Sync(ctx context.Context) (*MihomoSyncResult, erro
 	}
 	now := time.Now()
 	result := &MihomoSyncResult{
-		Path:          s.configPath,
-		ProxyCount:    len(proxies),
-		ListenerCount: len(effectiveNodes),
-		UpdatedAt:     &now,
+		Path:            s.configPath,
+		ProxyCount:      len(proxies),
+		ListenerCount:   len(effectiveNodes),
+		WarpTotal:       warpTotal,
+		WarpDifferented: warpDifferented,
+		WarpMissing:     warpMissing,
+		UpdatedAt:       &now,
+	}
+	if warpErr != nil {
+		result.Warning = warpErr.Error()
 	}
 	if warning := s.reloadRuntimeConfig(ctx); warning != "" {
-		result.Warning = warning
+		if result.Warning != "" {
+			result.Warning = result.Warning + "; " + warning
+		} else {
+			result.Warning = warning
+		}
 	} else {
 		result.Reloaded = true
 	}

@@ -20,6 +20,7 @@ type ControlHandler struct {
 	settings      *service.SettingsService
 	nodeChecks    *service.NodeCheckScheduler
 	logCleanup    *service.LogCleanupScheduler
+	warp          *service.WarpService
 	auth          *service.AdminAuthService
 }
 
@@ -33,6 +34,7 @@ func NewControlHandler(
 	settings *service.SettingsService,
 	nodeChecks *service.NodeCheckScheduler,
 	logCleanup *service.LogCleanupScheduler,
+	warp *service.WarpService,
 	auth *service.AdminAuthService,
 ) *ControlHandler {
 	return &ControlHandler{
@@ -45,6 +47,7 @@ func NewControlHandler(
 		settings:      settings,
 		nodeChecks:    nodeChecks,
 		logCleanup:    logCleanup,
+		warp:          warp,
 		auth:          auth,
 	}
 }
@@ -64,6 +67,8 @@ func (h *ControlHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/admin/import", h.importNodes)
 	mux.HandleFunc("/api/v1/admin/mihomo-config", h.mihomoConfigCollection)
 	mux.HandleFunc("/api/v1/admin/mihomo-config/sync", h.mihomoConfigSync)
+	mux.HandleFunc("/api/v1/admin/warp/status", h.warpStatus)
+	mux.HandleFunc("/api/v1/admin/warp/seed", h.warpSeed)
 	mux.HandleFunc("/api/v1/admin/node-groups", h.nodeGroupsCollection)
 	mux.HandleFunc("/api/v1/admin/node-groups/", h.nodeGroupsItem)
 	mux.HandleFunc("/api/v1/admin/nodes", h.nodesCollection)

@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 )
 
@@ -18,6 +19,7 @@ type Config struct {
 	MihomoRuntimeConfigPath string
 	MihomoBinary            string
 	MihomoAutoSpawn         bool
+	WarpSeedPath            string
 	UpstreamHost            string
 	AdminOnly               bool
 	AdminKey                string
@@ -44,6 +46,7 @@ func Load() Config {
 	cfg.MihomoRuntimeConfigPath = envOrDefault("MIHOMO_RUNTIME_CONFIG_PATH", "/root/.config/mihomo/config.yaml")
 	cfg.MihomoBinary = envOrDefault("MIHOMO_BINARY", "mihomo")
 	cfg.MihomoAutoSpawn = envBoolOrDefault("MIHOMO_AUTO_SPAWN", true)
+	cfg.WarpSeedPath = envOrDefault("WARP_SEED_PATH", filepath.Join(filepath.Dir(cfg.MihomoConfigPath), "warp_identities.json"))
 	return cfg
 }
 
